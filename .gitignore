@@ -1,0 +1,5 @@
+/bin/
+daemon.log
+*.db
+*.db-shm
+*.db-wal
