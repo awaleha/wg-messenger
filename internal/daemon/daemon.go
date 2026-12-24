@@ -2,11 +2,13 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/awaleha/wg-messenger/internal/messages"
@@ -30,11 +32,10 @@ func NewDaemon() (*Daemon, error) {
 		logger:  logger,
 		logFile: f,
 	}, nil
-
 }
 
 func Run(d *Daemon, addr string) error {
-	defer d.logFile.Close()
+	defer d.logFile.Close() // runs last: after handlers are drained
 
 	ctx, stop := signal.NotifyContext(
 		context.Background(),
@@ -43,57 +44,49 @@ func Run(d *Daemon, addr string) error {
 	)
 	defer stop()
 
-	// Creating listener
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
+
 	d.logger.Info("<daemon> listening on socket -> ", "addr", addr)
 
-	errCh := make(chan error, 1)
-
-	// Catching CTRL+C and closing gracefully
-	go func() {
-		<-ctx.Done()
-		d.logger.Info("shutting down daemon...")
-		ln.Close() // forces Accept() to unblock
-	}()
+	runDone := make(chan struct{})
+	defer close(runDone)
 
 	go func() {
-		errCh <- ListenLoop(ctx, ln, d)
+		select {
+		case <-ctx.Done():
+			d.logger.Info("shutting down daemon...")
+			ln.Close()
+		case <-runDone:
+		}
 	}()
 
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-errCh:
-		return err
-	}
-}
+	var wg sync.WaitGroup
+	defer wg.Wait() // runs before close(runDone) and logFile.Close
 
-func ListenLoop(ctx context.Context, ln net.Listener, d *Daemon) error {
 	for {
-		//Waiting for new connections
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil // expected shutdown
-			default:
-				return err
-
+			if errors.Is(err, net.ErrClosed) {
+				return nil
 			}
+			return err
 		}
 
-		//Handle the connection
-		go handleConnection(conn, d)
+		wg.Add(1)
+		go func(c net.Conn) {
+			defer wg.Done()
+			handleConnection(c, d)
+		}(conn)
 	}
 }
 
 func handleConnection(conn net.Conn, d *Daemon) {
 	defer conn.Close()
-	//read from the client
+	// read from the client
 	msg, err := messages.Decode(conn)
 	if err != nil {
 		fmt.Fprintln(d.logFile, "Error reading from user: "+err.Error())
